@@ -46,6 +46,7 @@
   var TV = params.get("tv") === "1";
   var state = {
     data: null, error: null,
+    classes: null,                             // today's classes + coaches, live from Wodify (/api/workout?part=classes)
     manual: null,                              // class id being shown instead of live
     follow: false,                             // true: rejoin live once it catches up (pop-up switches)
     manualProgram: params.get("program"),      // program with no class today
@@ -176,7 +177,7 @@
   function render() {
     var now = gymNow();
     if (state.day !== null && state.day !== now.day) {       // new day
-      state.manual = null; state.manualProgram = null; state.dismissed = {}; state.offset = 0; state.days = {}; hideToast(); setUrl(null); load();
+      state.manual = null; state.manualProgram = null; state.dismissed = {}; state.offset = 0; state.days = {}; state.classes = null; hideToast(); setUrl(null); load(); loadClasses();
     }
     state.day = now.day;
     renderDays(now);
@@ -216,7 +217,7 @@
       else if (c.when === "later" && !nextFlag) { tag = '<span class="tag">Next</span>'; cls.push("is-next"); nextFlag = true; }
       else if (c.when === "done") cls.push("is-done");
       if (sel && c.id === sel.id) cls.push("is-sel");
-      var inner = '<span class="t">' + fmt(c.x.t) + '</span><span class="p">' + esc(c.x.n) + tag + '</span><span class="c">' + esc(c.x.c || "") + "</span>";
+      var inner = '<span class="t">' + fmt(c.x.t) + '</span><span class="p">' + esc(c.x.n) + tag + '</span><span class="c">' + esc(coachOf(c)) + "</span>";
       if (!c.wk) return '<li class="' + cls.join(" ") + '"><a href="/youth">' + inner + "</a></li>";
       return '<li class="' + cls.join(" ") + '"><button type="button" data-class="' + esc(c.id) + '"' +
         (sel && c.id === sel.id ? ' aria-current="true"' : "") + ">" + inner + "</button></li>";
@@ -262,7 +263,7 @@
 
     if (!c.wk) {   // Youth: programmed by ATP, booked on Upper Hand
       els.title.textContent = c.x.n;
-      els.meta.textContent = fmt(c.x.t) + (c.x.c ? " · " + c.x.c : "");
+      els.meta.textContent = fmt(c.x.t) + (coachOf(c) ? " · " + coachOf(c) : "");
       els.body.innerHTML = '<p>ATP youth sessions are programmed by the ATP coaches and booked on Upper Hand. <a href="/youth">See youth training</a>.</p>';
       els.live.innerHTML = liveNote(live); return;
     }
@@ -272,7 +273,7 @@
     els.title.textContent = heading + (w && w.found && w.title && !sameName(w.title, heading) ? ": " + w.title : "");
     var meta = [];
     if (c.x.t) meta.push(fmt(c.x.t) + (dur(c.x) !== 60 ? " · " + dur(c.x) + " min" : ""));
-    if (c.x.c) meta.push("Coach " + c.x.c);
+    if (coachOf(c)) meta.push("Coach " + coachOf(c));
     els.meta.textContent = meta.join(" · ");
     els.live.innerHTML = liveNote(live);
 
@@ -304,11 +305,24 @@
     }
   }
 
+  // Coach: live from Wodify for today, so subs and swaps show up; the schedule in site.js is the fallback
+  var PROG_OF = { crossfit: "crossfit", lift: "crossfit", hyrox: "hyrox", vitality: "vitality", youth: "atp" };
+  function progKey(name) { var n = String(name || "").toLowerCase(); return n.indexOf("atp") > -1 || n.indexOf("youth") > -1 ? "atp" : n.replace(/[^a-z]/g, ""); }
+  function coachOf(c) {
+    var x = c.x || c;
+    if (state.classes && !state.offset && x.t) {
+      var same = state.classes.filter(function (w) { return w.time === x.t; });
+      var m = same.filter(function (w) { return progKey(w.program) === PROG_OF[x.p]; })[0] || (same.length === 1 ? same[0] : null);
+      if (m && m.coaches && m.coaches.length) return m.coaches.join(" & ");
+    }
+    return x.c || "";
+  }
+
   // Skip Wodify's default names ("CrossFit 10/27/2026", "Tuesday", "Vitality"): they repeat what's on screen
   function sameName(a, b) {
     var n = function (s) { return String(s).toLowerCase().replace(/[^a-z0-9]/g, ""); };
     var t = String(a);
-    if (/\d{1,2}[\/.-]\d{1,2}/.test(t) || /^(mon|tue|wed|thu|fri|sat|sun)[a-z]*\.?$/i.test(t.trim())) return true;
+    if (/\d{1,2}[\/.-]\d{1,2}/.test(t) || /\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.? \d{1,2}\b/i.test(t) || /^(mon|tue|wed|thu|fri|sat|sun)[a-z]*\.?$/i.test(t.trim())) return true;
     return n(t) === n(b) || n(t).indexOf(n(b).replace(/55$/, "")) === 0 || ["crossfit", "hyrox", "vitality"].indexOf(n(t)) > -1;
   }
 
@@ -594,7 +608,8 @@
       if (s > best.size + 0.05) best = { size: s, grid: g };
     });
     if (parts) parts.style.gridTemplateColumns = best.grid || "";
-    body.style.fontSize = best.size.toFixed(2) + "vh";
+    // Round down: rounding up (toFixed) could land just past the size that fit and clip the last line
+    body.style.fontSize = (Math.floor(best.size * 100) / 100 - 0.02).toFixed(2) + "vh";
   }
   if (TV) {
     document.body.classList.add("tv");
@@ -629,10 +644,19 @@
       .then(function () { slot.loading = false; render(); });
   }
 
+  function loadClasses() {
+    return fetch("/api/workout?part=classes", { headers: { accept: "application/json" }, cache: "no-store" })
+      .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
+      .then(function (j) { if (j && j.classes) { state.classes = j.classes; render(); } })
+      .catch(function () {});                          // keep the schedule's coach names
+  }
+
   render();
   load();
+  loadClasses();
+  setInterval(loadClasses, 10 * 60 * 1000);
   setInterval(render, 20 * 1000);
   setInterval(tickToast, 1000);
   setInterval(function () { load(); }, 5 * 60 * 1000);
-  document.addEventListener("visibilitychange", function () { if (!document.hidden) { load(); keepAwake(); } });
+  document.addEventListener("visibilitychange", function () { if (!document.hidden) { load(); loadClasses(); keepAwake(); } });
 })();

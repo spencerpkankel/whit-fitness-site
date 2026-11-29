@@ -157,7 +157,8 @@ function normComponents(list) {
     const rawNotes = pick(c, "Comment", "Comments", "Notes", "CoachNotes", "coach_notes", "AthleteNotes");
     const videos = videosIn(rawDesc, rawNotes,
       pick(c, "VideoURL", "video_url", "Video", "VideoLink", "video_link", "DemoVideo", "demo_video", "MediaURL", "media_url", "URL", "Link"));
-    const name = toText(pick(c, "Name", "ComponentName", "component_name", "Title", "title", "Label"));
+    const name = toText(pick(c, "Name", "ComponentName", "component_name", "Title", "title", "Label")) ||
+      (videos.length ? toText(pick(c, "video_name", "VideoName")) : "");
     const desc = stripVideoUrls(toText(rawDesc));
     const notes = stripVideoUrls(toText(rawNotes));
     const section = pick(c, "IsSection", "is_section", "SectionHeader");
@@ -253,14 +254,66 @@ async function fromSearch(key, date, prog) {
   };
 }
 
-async function loadProgram(key, date, prog) {
+async function loadProgram(key, date, prog, day) {
   let r = await fromFormatted(key, date, prog).catch((e) => ({ ok: false, error: String(e) }));
   if (!r.ok) {
     const r2 = await fromSearch(key, date, prog).catch((e) => ({ ok: false, error: String(e) }));
     if (r2.ok) return r2;
     r.fallback = r2;
+    return r;
   }
+  // The formatted workout leaves out parts that are only a video (e.g. Sunday's mobility follow-along,
+  // added in Wodify as a "Video URL" part). Read those from /workouts/{id} and add them at the end.
+  const extra = await videoOnlyParts(key, day, prog).catch(() => []);
+  const have = new Set();
+  r.workout.components.forEach((c) => (c.videos || []).forEach((v) => have.add(v.id)));
+  extra.filter((p) => p.videos.some((v) => !have.has(v.id))).forEach((p) => r.workout.components.push(p));
+  if (extra.length) r.workout.html = "";
   return r;
+}
+
+// One /workouts/search per request covers every program for the day
+async function dayWorkouts(key, date) {
+  const q = encodeURIComponent(`date|eq|${date}`);
+  const s = await wodify(`/workouts/search?q=${q}&page_size=20`, key);
+  return s.status === 200 ? asArray(pick(s.body, "workouts", "records", "data", "items")) : [];
+}
+async function videoOnlyParts(key, day, prog) {
+  const rows = await day;
+  const hit = rows.find((w) => w && String(pick(w, "program_id")) === String(prog.id) && pick(w, "id"));
+  if (!hit) return [];
+  const one = await wodify(`/workouts/${pick(hit, "id")}`, key);
+  if (one.status !== 200) return [];
+  const w = pick(one.body, "workout", "data") || one.body;
+  return normComponents(asArray(pick(w, "workout_components", "components"))
+    .filter((c) => pick(c, "is_video_url") === true && !toText(pick(c, "name", "description", "comment"))))
+    .filter((p) => p.videos && p.videos.length);
+}
+
+/* ---------- today's classes and who is coaching them ----------
+   GET /api/workout?part=classes -> { date, classes: [{ time, name, program, coaches: [..] }] }
+   Coaches are only on the single-class record, so this is 1 + (number of classes) calls; cached 10 min. */
+async function todaysClasses(key, date) {
+  const q = encodeURIComponent(`start_date|eq|${date}`);
+  const s = await wodify(`/classes/search?q=${q}&page_size=50`, key);
+  if (s.status !== 200 || s.body._raw !== undefined) throw new Error(`classes HTTP ${s.status}`);
+  const list = asArray(pick(s.body, "classes")).filter((c) => !pick(c, "is_cancelled") && !pick(c, "is_deleted"));
+  const out = [];
+  for (let i = 0; i < list.length; i += 4) {                 // Wodify allows 5 requests/sec
+    if (i) await new Promise((r) => setTimeout(r, 1000));
+    out.push(...await Promise.all(list.slice(i, i + 4).map(async (c) => {
+      const one = await wodify(`/classes/${pick(c, "id")}`, key).catch(() => null);
+      const coaches = one && one.status === 200 ? asArray(pick(one.body, "coaches")) : [];
+      coaches.sort((a, b) => (pick(b, "is_primary") ? 1 : 0) - (pick(a, "is_primary") ? 1 : 0));
+      return {
+        time: String(pick(c, "start_time") || "").slice(0, 5),
+        name: toText(pick(c, "name")),
+        program: toText(pick(c, "program_name")),
+        coaches: coaches.map((x) => toText(pick(x, "coach"))).filter(Boolean),
+      };
+    })));
+  }
+  return out.sort((a, b) => a.time.localeCompare(b.time));
 }
 
 module.exports = async function handler(req, res) {
@@ -275,6 +328,20 @@ module.exports = async function handler(req, res) {
   }
   const url = new URL(req.url, "http://x");
   const debug = process.env.WORKOUT_DEBUG_KEY && url.searchParams.get("debug") === process.env.WORKOUT_DEBUG_KEY;
+  if (url.searchParams.get("part") === "classes") {
+    try {
+      const classes = await todaysClasses(key, gymDate());
+      // Coach swaps made in Wodify show up within about 10 minutes
+      res.setHeader("Cache-Control", debug ? "no-store" : "public, s-maxage=600, stale-while-revalidate=1800");
+      res.statusCode = 200;
+      res.end(JSON.stringify({ date: gymDate(), classes }));
+    } catch (e) {
+      res.statusCode = 502;
+      res.end(JSON.stringify({ error: "wodify", message: String(e) }));
+    }
+    return;
+  }
+
   // Today by default; ?date= may ask for an earlier day this week (Mon..today), never a future one
   const today = gymDate();
   let date = today;
@@ -291,8 +358,9 @@ module.exports = async function handler(req, res) {
     date = asked;
   }
 
+  const day = dayWorkouts(key, date).catch(() => []);
   const entries = await Promise.all(
-    Object.entries(PROGRAMS).map(async ([k, prog]) => [k, await loadProgram(key, date, prog)])
+    Object.entries(PROGRAMS).map(async ([k, prog]) => [k, await loadProgram(key, date, prog, day)])
   );
   const programs = {};
   const raw = {};
@@ -308,4 +376,4 @@ module.exports = async function handler(req, res) {
   res.end(JSON.stringify(debug ? { date, programs, raw } : { date, programs }));
 };
 
-module.exports._test = { toText, cleanHtml, normComponents, gymDate, parseFormatted, videosIn, stripVideoUrls };
+module.exports._test = { toText, cleanHtml, normComponents, gymDate, parseFormatted, videosIn, stripVideoUrls, todaysClasses };
