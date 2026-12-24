@@ -29,6 +29,12 @@ function gymDate(d = new Date()) {
   return new Intl.DateTimeFormat("en-CA", { timeZone: TZ, year: "numeric", month: "2-digit", day: "2-digit" }).format(d);
 }
 
+function addDays(iso, n) {
+  const d = new Date(iso + "T12:00:00Z"); d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+}
+function mondayOf(iso) { return addDays(iso, -((new Date(iso + "T12:00:00Z").getUTCDay() + 6) % 7)); }
+
 async function wodifyAt(host, path, key) {
   const r = await fetch(host + path, { headers: { "x-api-key": key, accept: "application/json" } });
   const text = await r.text();
@@ -290,26 +296,42 @@ async function videoOnlyParts(key, day, prog) {
     .filter((p) => p.videos && p.videos.length);
 }
 
-/* ---------- today's classes and who is coaching them ----------
-   GET /api/workout?part=classes -> { date, classes: [{ time, name, program, coaches: [..] }] }
-   Coaches are only on the single-class record, so this is 1 + (number of classes) calls; cached 10 min. */
-async function todaysClasses(key, date) {
+/* ---------- the day's classes and who is coaching them ----------
+   GET /api/workout?part=classes[&date=YYYY-MM-DD] -> { date, classes: [{ time, dur, name, program, coaches }] }
+   This is the class list the board draws, so cancelled and deleted classes are left out here.
+   Open gym and childcare are left out too: the board doesn't list them as classes.
+   Coaches are only on the single-class record, so this is 1 + (number of classes) calls.
+   coaches is null when Wodify didn't answer for that class (not the same as "nobody assigned"). */
+const NOT_A_CLASS = /open gym|childcare|child care/i;
+async function classCoaches(key, id) {
+  for (let tries = 0; tries < 2; tries++) {
+    if (tries) await new Promise((r) => setTimeout(r, 1200));   // most likely the 5-per-second limit
+    const one = await wodify(`/classes/${id}`, key).catch(() => null);
+    if (one && one.status === 200 && one.body && one.body._raw === undefined) {
+      const coaches = asArray(pick(one.body, "coaches"));
+      coaches.sort((a, b) => (pick(b, "is_primary") ? 1 : 0) - (pick(a, "is_primary") ? 1 : 0));
+      return coaches.map((x) => toText(pick(x, "coach"))).filter(Boolean);
+    }
+  }
+  return null;
+}
+async function dayClasses(key, date) {
   const q = encodeURIComponent(`start_date|eq|${date}`);
   const s = await wodify(`/classes/search?q=${q}&page_size=50`, key);
   if (s.status !== 200 || s.body._raw !== undefined) throw new Error(`classes HTTP ${s.status}`);
-  const list = asArray(pick(s.body, "classes")).filter((c) => !pick(c, "is_cancelled") && !pick(c, "is_deleted"));
+  const list = asArray(pick(s.body, "classes")).filter((c) => !pick(c, "is_cancelled") && !pick(c, "is_deleted") &&
+    !NOT_A_CLASS.test(`${pick(c, "name") || ""} ${pick(c, "program_name") || ""}`));
   const out = [];
   for (let i = 0; i < list.length; i += 4) {                 // Wodify allows 5 requests/sec
     if (i) await new Promise((r) => setTimeout(r, 1000));
     out.push(...await Promise.all(list.slice(i, i + 4).map(async (c) => {
-      const one = await wodify(`/classes/${pick(c, "id")}`, key).catch(() => null);
-      const coaches = one && one.status === 200 ? asArray(pick(one.body, "coaches")) : [];
-      coaches.sort((a, b) => (pick(b, "is_primary") ? 1 : 0) - (pick(a, "is_primary") ? 1 : 0));
+      const mins = (Date.parse(pick(c, "end_date_time")) - Date.parse(pick(c, "start_date_time"))) / 60000;
       return {
         time: String(pick(c, "start_time") || "").slice(0, 5),
+        dur: mins > 0 && mins < 24 * 60 ? mins : 60,
         name: toText(pick(c, "name")),
         program: toText(pick(c, "program_name")),
-        coaches: coaches.map((x) => toText(pick(x, "coach"))).filter(Boolean),
+        coaches: await classCoaches(key, pick(c, "id")),
       };
     })));
   }
@@ -329,13 +351,25 @@ module.exports = async function handler(req, res) {
   const url = new URL(req.url, "http://x");
   const debug = process.env.WORKOUT_DEBUG_KEY && url.searchParams.get("debug") === process.env.WORKOUT_DEBUG_KEY;
   if (url.searchParams.get("part") === "classes") {
+    // Today by default; ?date= may ask for any day of this week (the class schedule is public, unlike workouts)
+    const today = gymDate();
+    const day = url.searchParams.get("date") || today;
+    const mon = mondayOf(today);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || day < mon || day > addDays(mon, 6)) {
+      res.statusCode = 400;
+      res.end(JSON.stringify({ error: "date_out_of_range", message: "Only this week's days are available." }));
+      return;
+    }
     try {
-      const classes = await todaysClasses(key, gymDate());
-      // Coach swaps made in Wodify show up within about 10 minutes
-      res.setHeader("Cache-Control", debug ? "no-store" : "public, s-maxage=600, stale-while-revalidate=1800");
+      const classes = await dayClasses(key, day);
+      // The board asks every 5 minutes. No stale-while-revalidate: with one TV polling, that would always
+      // hand back the previous answer (and yesterday's classes after midnight).
+      const missing = classes.some((c) => c.coaches === null);
+      res.setHeader("Cache-Control", debug ? "no-store" : `public, s-maxage=${missing ? 45 : 240}`);
       res.statusCode = 200;
-      res.end(JSON.stringify({ date: gymDate(), classes }));
+      res.end(JSON.stringify({ date: day, classes }));
     } catch (e) {
+      res.setHeader("Cache-Control", "no-store");
       res.statusCode = 502;
       res.end(JSON.stringify({ error: "wodify", message: String(e) }));
     }
@@ -347,9 +381,7 @@ module.exports = async function handler(req, res) {
   let date = today;
   const asked = url.searchParams.get("date");
   if (asked) {
-    const wd = new Date(today + "T12:00:00Z").getUTCDay();             // 0 = Sunday
-    const monday = new Date(today + "T12:00:00Z"); monday.setUTCDate(monday.getUTCDate() - ((wd + 6) % 7));
-    const mon = monday.toISOString().slice(0, 10);
+    const mon = mondayOf(today);
     if (!/^\d{4}-\d{2}-\d{2}$/.test(asked) || asked > today || asked < mon) {
       res.statusCode = 400;
       res.end(JSON.stringify({ error: "date_out_of_range", message: "Only this week's days up to today are available." }));
@@ -376,4 +408,4 @@ module.exports = async function handler(req, res) {
   res.end(JSON.stringify(debug ? { date, programs, raw } : { date, programs }));
 };
 
-module.exports._test = { toText, cleanHtml, normComponents, gymDate, parseFormatted, videosIn, stripVideoUrls, todaysClasses };
+module.exports._test = { toText, cleanHtml, normComponents, gymDate, parseFormatted, videosIn, stripVideoUrls, dayClasses, mondayOf, addDays };

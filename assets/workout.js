@@ -1,7 +1,9 @@
 /* Whit Fitness: /workout page (also runs the gym TVs at /workout?tv=1).
 
-   Reads the class schedule from site.js (window.WHIT_SCHEDULE) and today's workouts
-   from /api/workout (Wodify), then shows the workout for the class that's on now.
+   Reads the day's classes and coaches from /api/workout?part=classes and the workouts from
+   /api/workout (both live from Wodify), then shows the workout for the class that's on now.
+   A class cancelled in Wodify drops off the board within about 5 minutes. The fixed schedule in
+   site.js (window.WHIT_SCHEDULE) is only a stand-in, without coach names, until Wodify answers.
 
    How it moves through the day
    - While a class is on, its workout is shown.
@@ -28,6 +30,7 @@
   var DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
   var MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
   var LEAD = 10;                 // minutes before a class that the pop-up / switch happens
+  var CLASSES_EVERY = 5 * 60e3;  // how often to ask Wodify for class and coach changes
 
   // Schedule program -> Wodify program that holds its workout
   var WORKOUT_OF = { crossfit: "crossfit", lift: "crossfit", hyrox: "hyrox", vitality: "vitality" };
@@ -46,7 +49,7 @@
   var TV = params.get("tv") === "1";
   var state = {
     data: null, error: null,
-    classes: null,                             // today's classes + coaches, live from Wodify (/api/workout?part=classes)
+    live: {},                                  // classes + coaches per date, from Wodify: { "2026-10-26": { classes, at, tried, loading } }
     manual: null,                              // class id being shown instead of live
     follow: false,                             // true: rejoin live once it catches up (pop-up switches)
     manualProgram: params.get("program"),      // program with no class today
@@ -100,13 +103,41 @@
   }
 
   /* ---------- schedule ---------- */
-  function classesToday(now) {
-    return SCHEDULE.filter(function (x) { return x.d === now.day && x.p !== "open" && x.p !== "childcare"; })
-      .map(function (x) {
-        var s = toMin(x.t), e = s + dur(x);
-        return { x: x, id: x.t + "-" + x.p, start: s, end: e, wk: WORKOUT_OF[x.p] || null,
-          when: now.min >= e ? "done" : now.min >= s ? "now" : "later" };
+  // One class from Wodify, in the same shape as a site.js schedule row. Programs the board doesn't show give null.
+  function fromWodify(w) {
+    var prog = String(w.program || "").toLowerCase(), p, n;
+    if (/atp|youth/.test(prog)) { p = "youth"; n = "Youth (ATP)"; }
+    else if (prog.indexOf("hyrox") > -1) { p = "hyrox"; n = LABEL.hyrox; }
+    else if (prog.indexOf("vitality") > -1) { p = "vitality"; n = LABEL.vitality; }
+    else if (prog.indexOf("crossfit") > -1) {
+      p = /lift|mobility/i.test(w.name) ? "lift" : "crossfit";
+      n = p === "lift" ? String(w.name).replace(/\s*:?\s*\d{1,2}:\d{2}\s*[ap]m\s*/i, " ").trim() : LABEL.crossfit;
+    }
+    if (!p || !/^\d{2}:\d{2}$/.test(w.time)) return null;
+    return { t: w.time, dur: w.dur || 60, p: p, n: n, c: (w.coaches || []).join(" & ") };
+  }
+  // The day's classes: Wodify's list once it has loaded, so cancellations, extra classes and coach swaps
+  // all show. Until then, the usual week from site.js with the coach left blank rather than guessed.
+  function rowsFor(now) {
+    var iso = isoAdd(isoToday(), now.other ? state.offset : 0);
+    var live = state.live[iso];
+    if (live && live.classes && new Date(iso + "T12:00:00Z").getUTCDay() === now.day) {   // ?day= previews use site.js
+      var seen = {};
+      return live.classes.map(fromWodify).filter(function (x) {
+        var id = x && x.t + "-" + x.p;
+        if (!x || seen[id]) return false;
+        return (seen[id] = true);
       });
+    }
+    return SCHEDULE.filter(function (x) { return x.d === now.day && x.p !== "open" && x.p !== "childcare"; })
+      .map(function (x) { return { t: x.t, dur: x.dur, p: x.p, n: x.n, c: "" }; });
+  }
+  function classesToday(now) {
+    return rowsFor(now).map(function (x) {
+      var s = toMin(x.t), e = s + dur(x);
+      return { x: x, id: x.t + "-" + x.p, start: s, end: e, wk: WORKOUT_OF[x.p] || null,
+        when: now.min >= e ? "done" : now.min >= s ? "now" : "later" };
+    });
   }
   function byId(list, id) { return list.filter(function (c) { return c.id === id; })[0] || null; }
 
@@ -177,7 +208,7 @@
   function render() {
     var now = gymNow();
     if (state.day !== null && state.day !== now.day) {       // new day
-      state.manual = null; state.manualProgram = null; state.dismissed = {}; state.offset = 0; state.days = {}; state.classes = null; hideToast(); setUrl(null); load(); loadClasses();
+      state.manual = null; state.manualProgram = null; state.dismissed = {}; state.offset = 0; state.days = {}; state.live = {}; hideToast(); setUrl(null); load(); loadClasses();
     }
     state.day = now.day;
     renderDays(now);
@@ -186,6 +217,7 @@
     var slot = state.days[iso] || {};
     state.data = slot.data || null; state.error = slot.error || null;
     if (state.offset < 0 && !slot.data && !slot.error && !slot.loading) load(iso);
+    if (state.offset) refreshClasses(iso);
     var list = classesToday(vnow);
     var pick = select(list, vnow);
     els.date.textContent = DAYS[vnow.day] + ", " + MONTHS[vnow.month] + " " + vnow.date;
@@ -305,18 +337,7 @@
     }
   }
 
-  // Coach: live from Wodify for today, so subs and swaps show up; the schedule in site.js is the fallback
-  var PROG_OF = { crossfit: "crossfit", lift: "crossfit", hyrox: "hyrox", vitality: "vitality", youth: "atp" };
-  function progKey(name) { var n = String(name || "").toLowerCase(); return n.indexOf("atp") > -1 || n.indexOf("youth") > -1 ? "atp" : n.replace(/[^a-z]/g, ""); }
-  function coachOf(c) {
-    var x = c.x || c;
-    if (state.classes && !state.offset && x.t) {
-      var same = state.classes.filter(function (w) { return w.time === x.t; });
-      var m = same.filter(function (w) { return progKey(w.program) === PROG_OF[x.p]; })[0] || (same.length === 1 ? same[0] : null);
-      if (m && m.coaches && m.coaches.length) return m.coaches.join(" & ");
-    }
-    return x.c || "";
-  }
+  function coachOf(c) { return c.x.c || ""; }
 
   // Skip Wodify's default names ("CrossFit 10/27/2026", "Tuesday", "Vitality"): they repeat what's on screen
   function sameName(a, b) {
@@ -644,17 +665,37 @@
       .then(function () { slot.loading = false; render(); });
   }
 
-  function loadClasses() {
-    return fetch("/api/workout?part=classes", { headers: { accept: "application/json" }, cache: "no-store" })
+  function loadClasses(iso) {
+    var today = isoToday(); iso = iso || today;
+    var slot = state.live[iso] = state.live[iso] || {};
+    if (slot.loading) return;
+    slot.loading = true; slot.tried = Date.now();
+    return fetch("/api/workout?part=classes" + (iso === today ? "" : "&date=" + iso), { headers: { accept: "application/json" }, cache: "no-store" })
       .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
-      .then(function (j) { if (j && j.classes) { state.classes = j.classes; render(); } })
-      .catch(function () {});                          // keep the schedule's coach names
+      .then(function (j) {
+        if (!j || !j.classes || j.date !== iso) throw new Error("bad response");   // e.g. yesterday's list just after midnight
+        var old = slot.classes || [];
+        j.classes.forEach(function (w) {               // coach lookup failed this time: keep the last one Wodify gave us
+          if (w.coaches) return;
+          var was = old.filter(function (o) { return o.time === w.time && o.name === w.name; })[0];
+          w.coaches = was ? was.coaches : null;
+        });
+        slot.classes = j.classes; slot.at = Date.now();
+      })
+      .catch(function () {})                           // keep the last good list
+      .then(function () { slot.loading = false; render(); });
+  }
+  // Every 5 minutes, or a minute after a try that failed
+  function refreshClasses(iso) {
+    var slot = state.live[iso || isoToday()] || {};
+    if (slot.loading || Date.now() - (slot.at || 0) < CLASSES_EVERY || Date.now() - (slot.tried || 0) < 60e3) return;
+    loadClasses(iso);
   }
 
   render();
   load();
   loadClasses();
-  setInterval(loadClasses, 10 * 60 * 1000);
+  setInterval(function () { refreshClasses(); }, 20 * 1000);
   setInterval(render, 20 * 1000);
   setInterval(tickToast, 1000);
   setInterval(function () { load(); }, 5 * 60 * 1000);
